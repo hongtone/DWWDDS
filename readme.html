@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>동화약품 도매자료 수신현황</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,'Apple SD Gothic Neo','Malgun Gothic',BlinkMacSystemFont,sans-serif;background:#EEF2F7;min-height:100vh}
+.pc{transition:all .15s ease;cursor:pointer}
+.pc:hover{border-color:#1B3A6B!important;box-shadow:0 6px 24px rgba(27,58,107,.17)!important}
+.pc:hover .cb{background:#1B3A6B!important;color:#fff!important}
+input:focus{border-color:#1B3A6B!important;outline:none}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:#F1F5F9}
+::-webkit-scrollbar-thumb{background:#CBD5E1;border-radius:3px}
+.modal-bg{position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:200;display:flex;align-items:flex-start;justify-content:center;padding:20px;overflow-y:auto;backdrop-filter:blur(3px)}
+.modal-box{background:#fff;border-radius:16px;width:100%;max-width:960px;display:flex;flex-direction:column;box-shadow:0 24px 64px rgba(15,23,42,.3);overflow:hidden;margin:40px auto 24px;max-height:90vh}
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script>
+const SK="dongwha-wholesale-html-v1";
+const NAVY="#1B3A6B",NAVYLT="#2356C0",GREEN="#15803D",GBG="#DCFCE7";
+let state={data:null,search:"",modal:null,ds:"",showUp:false,uploading:false,err:"",loading:true};
+
+/* ── 유틸 ── */
+const fmtM=s=>{const v=String(s||"");return v.length===6?`${v.slice(0,4)}년 ${v.slice(4,6)}월`:v;};
+const esc=s=>String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+
+/* ── Excel 파싱 ── */
+function parseXL(buf){
+  const wb=XLSX.read(new Uint8Array(buf),{type:"array"});
+  const rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{defval:""});
+  const pm={};let month="";
+  for(const row of rows){
+    const prov=String(row["자료제공처명"]||"").trim();
+    if(!prov)continue;
+    if(!month&&row["매출월"])month=String(row["매출월"]);
+    if(!pm[prov])pm[prov]={};
+    const cn=String(row["거래처명"]||"").trim(),ad=String(row["거래처 도로명주소"]||"").trim();
+    const ck=cn+"||"+ad;
+    if(!pm[prov][ck])pm[prov][ck]={n:cn,a:ad,pr:{}};
+    const cd=String(row["제품코드"]||"").trim(),pn=String(row["제품명"]||"").trim();
+    if(cd&&pn)pm[prov][ck].pr[cd]=pn;
+  }
+  const providers={};
+  for(const [prov,cm] of Object.entries(pm)){
+    const list=Object.values(cm).map(cx=>({n:cx.n,a:cx.a,p:Object.entries(cx.pr).map(([c,n])=>[c,n])}));
+    const ac=new Set(list.flatMap(cx=>cx.p.map(pair=>pair[0])));
+    providers[prov]={gc:list.length,pc:ac.size,list};
+  }
+  return{month,providers};
+}
+
+/* ── 스토리지 ── */
+async function load(){
+  try{
+    if(window.storage){const r=await window.storage.get(SK,true);if(r?.value){state.data=JSON.parse(r.value);}}
+  }catch(_){}
+  state.loading=false;render();
+}
+async function save(payload){
+  if(!window.storage)return;
+  const j=JSON.stringify(payload);
+  if(j.length>4500000)throw new Error("데이터 크기 초과 (4.5MB 제한)");
+  await window.storage.set(SK,j,true);
+}
+
+/* ── 데이터 헬퍼 ── */
+function getFiltered(){
+  if(!state.data?.providers)return[];
+  const q=state.search.trim().toLowerCase();
+  return Object.entries(state.data.providers).filter(([n])=>!q||n.toLowerCase().includes(q)).sort(([a],[b])=>a.localeCompare(b,"ko"));
+}
+
+function getDetailRows(){
+  const pn=state.modal;
+  if(!pn||!state.data?.providers?.[pn])return[];
+  let list=state.data.providers[pn].list;
+  const q=state.ds.trim().toLowerCase();
+  if(q){
+    list=list.filter(c=>c.n.toLowerCase().includes(q)||c.a.toLowerCase().includes(q)||c.p.some(([cd,nm])=>nm.toLowerCase().includes(q)||cd.includes(q)))
+      .map(c=>{const cm=c.n.toLowerCase().includes(q)||c.a.toLowerCase().includes(q);return{...c,p:cm?c.p:c.p.filter(([cd,nm])=>nm.toLowerCase().includes(q)||cd.includes(q))};});
+  }
+  const rows=[];
+  list.forEach((c,ci)=>{
+    if(!c.p.length){rows.push({cn:c.n,ad:c.a,cd:"-",pn:"-",isF:true,gi:ci});}
+    else c.p.forEach(([cd,nm],pi)=>rows.push({cn:c.n,ad:c.a,cd,pn:nm,isF:pi===0,gi:ci}));
+  });
+  return rows;
+}
+
+/* ── 이벤트 핸들러 ── */
+window._toggleUp=()=>{state.showUp=!state.showUp;state.err="";render();if(state.showUp){setTimeout(()=>{const fi=document.getElementById("fi");if(fi)fi.onchange=e=>_handleFile(e.target.files[0]);},50);}};
+window._openModal=n=>{state.modal=n;state.ds="";render();setTimeout(()=>{const di=document.getElementById("di");if(di){di.focus();di.oninput=e=>{state.ds=e.target.value;const tb=document.getElementById("tb");if(tb){tb.innerHTML=buildRows();const rc=document.getElementById("rc");if(rc){const r=getDetailRows();rc.textContent=`${new Set(r.filter(x=>x.isF).map(x=>x.cn+x.ad)).size}개 거래처 · ${r.length}행`;}}};};},50);};
+window._closeModal=()=>{state.modal=null;render();};
+window._search=v=>{state.search=v;const gl=document.getElementById("grid");const fl=getFiltered();if(gl)gl.innerHTML=buildGrid(fl);const sc=document.getElementById("sc");if(sc)sc.textContent=fl.length;};
+window._clearSearch=()=>{state.search="";const si=document.getElementById("si");if(si)si.value="";_search("");si?.focus();};
+window._triggerFile=()=>document.getElementById("fi")?.click();
+
+async function _handleFile(file){
+  if(!file)return;
+  if(!/\.(xlsx|xls)$/i.test(file.name)){state.err="Excel 파일(.xlsx)만 지원됩니다.";render();return;}
+  state.uploading=true;state.err="";render();
+  setTimeout(()=>document.getElementById("fi")?.addEventListener("change",()=>{}),10);
+  try{
+    const buf=await file.arrayBuffer();
+    const parsed=parseXL(buf);
+    const at=new Date().toLocaleString("ko-KR");
+    const payload={...parsed,uploadedAt:at};
+    await save(payload);
+    state.data=payload;state.showUp=false;
+  }catch(e){state.err="오류: "+(e.message||"알 수 없는 오류");}
+  state.uploading=false;render();
+}
+
+/* ── 렌더 함수 ── */
+function buildGrid(filtered){
+  if(!filtered.length)return`<div style="grid-column:1/-1;text-align:center;padding:60px;color:#94A3B8"><div style="font-size:28px;margin-bottom:8px">🔍</div><div style="font-size:14px">"${esc(state.search)}"에 대한 결과가 없습니다</div></div>`;
+  return filtered.map(([name,info])=>`
+    <div class="pc" onclick="_openModal('${esc(name).replace(/'/g,"&#39;")}')" style="background:#fff;border-radius:12px;padding:16px;border:1.5px solid #EDF0F5;box-shadow:0 1px 4px rgba(0,0,0,.07)">
+      <div style="display:inline-flex;align-items:center;gap:4px;background:${GBG};color:${GREEN};font-size:10px;font-weight:700;padding:2px 8px;border-radius:20px">✓ 수신완료</div>
+      <div style="margin-top:10px;font-size:13px;font-weight:700;color:#0F172A;line-height:1.55;word-break:keep-all">${esc(name)}</div>
+      <div style="display:flex;gap:14px;margin-top:8px">
+        <span style="font-size:12px;color:#64748B">거래처 <b style="color:${NAVY}">${info.gc}</b>곳</span>
+        <span style="font-size:12px;color:#64748B">품목 <b style="color:${NAVY}">${info.pc}</b>종</span>
+      </div>
+      <div class="cb" style="margin-top:12px;background:#F1F5F9;border-radius:8px;padding:7px;text-align:center;font-size:12px;font-weight:600;color:#475569">상세보기 →</div>
+    </div>`).join("");
+}
+
+function buildRows(){
+  const rows=getDetailRows();
+  if(!rows.length)return`<tr><td colspan="4" style="padding:48px;text-align:center;color:#94A3B8;font-size:13px">검색 결과가 없습니다</td></tr>`;
+  return rows.map(r=>{
+    const gt=r.isF&&r.gi>0?"border-top:2px solid #E2E8F0;":"";
+    const bg=r.gi%2===0?"#fff":"#F9FAFB";
+    return`<tr style="background:${bg}">
+      <td style="padding:9px 12px;border-bottom:1px solid #F1F5F9;vertical-align:top;font-size:12px;font-weight:${r.isF?600:400};color:${r.isF?"#0F172A":"transparent"};${gt}">${r.isF?esc(r.cn)||"-":""}</td>
+      <td style="padding:9px 12px;border-bottom:1px solid #F1F5F9;vertical-align:top;font-size:11px;color:${r.isF?"#64748B":"transparent"};line-height:1.45;${gt}">${r.isF?esc(r.ad)||"-":""}</td>
+      <td style="padding:9px 12px;border-bottom:1px solid #F1F5F9;vertical-align:top;font-size:11px;font-family:monospace;color:#64748B;${gt}">${esc(r.cd)}</td>
+      <td style="padding:9px 12px;border-bottom:1px solid #F1F5F9;vertical-align:top;font-size:12px;color:#0F172A;${gt}">${esc(r.pn)}</td>
+    </tr>`;
+  }).join("");
+}
+
+function render(){
+  const app=document.getElementById("app");
+  const filtered=getFiltered();
+  const pC=state.data?Object.keys(state.data.providers).length:0;
+
+  let html=`
+  <!-- 헤더 -->
+  <div style="background:linear-gradient(135deg,${NAVY},${NAVYLT});padding:0 24px;height:60px;display:flex;align-items:center;justify-content:space-between;box-shadow:0 2px 16px rgba(27,58,107,.4);position:sticky;top:0;z-index:100">
+    <div>
+      <div style="color:#fff;font-size:15px;font-weight:700;letter-spacing:-.3px">동화약품 도매자료 수신현황</div>
+      <div style="color:rgba(255,255,255,.6);font-size:10px;margin-top:1px">${state.loading?"로딩 중...":state.data?`${fmtM(state.data.month)} · 업데이트 ${esc(state.data.uploadedAt)}`:"업로드된 자료 없음"}</div>
+    </div>
+    <button onclick="_toggleUp()" style="background:rgba(255,255,255,.15);border:1px solid rgba(255,255,255,.3);color:#fff;padding:8px 16px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer">📤 Excel 업로드</button>
+  </div>`;
+
+  if(state.showUp)html+=`
+  <div style="background:#fff;margin:16px 24px 0;border-radius:12px;padding:24px;box-shadow:0 2px 12px rgba(0,0,0,.08);border:2px dashed #CBD5E1">
+    <div style="text-align:center">
+      <div style="font-size:28px;margin-bottom:8px">📊</div>
+      <div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:4px">SS차트 도매자료 Excel 업로드</div>
+      <div style="font-size:12px;color:#64748B;margin-bottom:4px">업로드 즉시 영업부 전체 MR 조회 가능 · 자동 업데이트</div>
+      <div style="font-size:11px;color:#94A3B8;margin-bottom:16px">지원: 일자별매출조회_*.xlsx (SS차트 원본 파일)</div>
+      ${state.uploading?`<div style="color:${NAVY};font-weight:600;font-size:14px">⏳ 데이터 처리 중... 잠시 기다려 주세요</div>`:`
+        <input id="fi" type="file" accept=".xlsx,.xls" style="display:none">
+        <button onclick="_triggerFile()" style="background:${NAVY};color:#fff;border:none;padding:10px 28px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer">파일 선택</button>`}
+      ${state.err?`<div style="margin-top:12px;color:#DC2626;font-size:12px;background:#FEF2F2;padding:10px 14px;border-radius:8px;text-align:left">⚠️ ${esc(state.err)}</div>`:""}
+    </div>
+  </div>`;
+
+  if(state.loading){html+=`<div style="display:flex;justify-content:center;align-items:center;padding:80px;color:#94A3B8;font-size:14px">데이터를 불러오는 중...</div>`;}
+  else if(state.data){
+    html+=`
+    <div style="display:flex;gap:12px;padding:16px 24px 0">
+      <div style="flex:1;background:#fff;border-radius:10px;padding:14px 18px;box-shadow:0 1px 4px rgba(0,0,0,.06)">
+        <div style="font-size:28px;font-weight:800;color:#16A34A;line-height:1">${pC}</div>
+        <div style="font-size:11px;color:#64748B;margin-top:4px">수신 완료 도매상 (당월)</div>
+      </div>
+      <div style="flex:1;background:#fff;border-radius:10px;padding:14px 18px;box-shadow:0 1px 4px rgba(0,0,0,.06)">
+        <div style="font-size:28px;font-weight:800;color:${NAVY};line-height:1" id="sc">${filtered.length}</div>
+        <div style="font-size:11px;color:#64748B;margin-top:4px">검색 결과</div>
+      </div>
+    </div>
+    <div style="margin:12px 24px 0;padding:10px 14px;background:#EFF6FF;border-radius:8px;border:1px solid #BFDBFE;font-size:11px;color:#1E40AF">
+      💡 표시된 도매상 = <b>당월 자료 수신 완료</b> &nbsp;|&nbsp; 목록에 없는 도매상 = <b>미수신</b> (자료 제출 요청 필요)
+    </div>
+    <div style="padding:12px 24px">
+      <div style="position:relative">
+        <span style="position:absolute;left:14px;top:50%;transform:translateY(-50%);font-size:15px;pointer-events:none">🔍</span>
+        <input id="si" type="text" placeholder="자료제공처명 검색..." value="${esc(state.search)}" oninput="_search(this.value)"
+          style="width:100%;padding:11px 40px 11px 44px;border:1.5px solid #E2E8F0;border-radius:10px;font-size:13px;background:#fff;box-sizing:border-box;box-shadow:0 1px 4px rgba(0,0,0,.06);color:#0F172A">
+        ${state.search?`<button onclick="_clearSearch()" style="position:absolute;right:12px;top:50%;transform:translateY(-50%);background:none;border:none;color:#94A3B8;cursor:pointer;font-size:16px">×</button>`:""}
+      </div>
+    </div>
+    <div id="grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px;padding:0 24px 32px">${buildGrid(filtered)}</div>`;
+  }else if(!state.showUp){
+    html+=`
+    <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;padding:80px 24px;text-align:center">
+      <div style="font-size:52px;margin-bottom:16px">📋</div>
+      <div style="font-size:18px;font-weight:700;color:#0F172A;margin-bottom:8px">업로드된 자료가 없습니다</div>
+      <div style="font-size:13px;color:#64748B;margin-bottom:24px">SS차트에서 도매자료 Excel을 다운받아 업로드해 주세요</div>
+      <button onclick="_toggleUp()" style="background:${NAVY};color:#fff;border:none;padding:12px 28px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer">📤 업로드 시작하기</button>
+    </div>`;
+  }
+
+  if(state.modal&&state.data?.providers?.[state.modal]){
+    const pd=state.data.providers[state.modal];
+    const rows=getDetailRows();
+    html+=`
+    <div class="modal-bg" onclick="if(event.target.classList.contains('modal-bg'))_closeModal()">
+      <div class="modal-box">
+        <div style="background:linear-gradient(135deg,${NAVY},${NAVYLT});padding:18px 24px;display:flex;justify-content:space-between;align-items:flex-start;flex-shrink:0">
+          <div>
+            <div style="font-size:10px;color:rgba(255,255,255,.5);letter-spacing:.8px;text-transform:uppercase">자료제공처</div>
+            <div style="font-size:16px;font-weight:700;color:#fff;margin-top:4px;word-break:keep-all">${esc(state.modal)}</div>
+            <div style="display:flex;gap:16px;margin-top:6px">
+              <span style="font-size:11px;color:rgba(255,255,255,.75)">거래처 ${pd.gc}곳</span>
+              <span style="font-size:11px;color:rgba(255,255,255,.75)">품목 ${pd.pc}종</span>
+            </div>
+          </div>
+          <button onclick="_closeModal()" style="background:rgba(255,255,255,.15);border:none;color:#fff;width:32px;height:32px;border-radius:8px;cursor:pointer;font-size:20px;line-height:32px;text-align:center;flex-shrink:0">×</button>
+        </div>
+        <div style="padding:12px 24px;border-bottom:1px solid #F1F5F9;flex-shrink:0">
+          <input id="di" type="text" placeholder="거래처명 · 주소 · 제품코드 · 제품명 검색..." value="${esc(state.ds)}"
+            style="width:100%;padding:10px 14px;border:1.5px solid #E2E8F0;border-radius:8px;font-size:13px;box-sizing:border-box;color:#0F172A">
+        </div>
+        <div style="overflow:auto;max-height:55vh">
+          <table style="width:100%;border-collapse:collapse">
+            <thead><tr>
+              <th style="background:#F8FAFC;padding:10px 12px;text-align:left;font-weight:600;font-size:11px;color:#475569;border-bottom:1px solid #E2E8F0;position:sticky;top:0;width:20%;white-space:nowrap;z-index:1">거래처명</th>
+              <th style="background:#F8FAFC;padding:10px 12px;text-align:left;font-weight:600;font-size:11px;color:#475569;border-bottom:1px solid #E2E8F0;position:sticky;top:0;width:32%;z-index:1">거래처 주소</th>
+              <th style="background:#F8FAFC;padding:10px 12px;text-align:left;font-weight:600;font-size:11px;color:#475569;border-bottom:1px solid #E2E8F0;position:sticky;top:0;width:12%;white-space:nowrap;z-index:1">제품코드</th>
+              <th style="background:#F8FAFC;padding:10px 12px;text-align:left;font-weight:600;font-size:11px;color:#475569;border-bottom:1px solid #E2E8F0;position:sticky;top:0;width:36%;z-index:1">제품명</th>
+            </tr></thead>
+            <tbody id="tb">${buildRows()}</tbody>
+          </table>
+        </div>
+        <div style="padding:10px 24px;border-top:1px solid #F1F5F9;background:#F8FAFC;flex-shrink:0;display:flex;justify-content:space-between;align-items:center">
+          <span id="rc" style="font-size:11px;color:#94A3B8">${new Set(rows.filter(r=>r.isF).map(r=>r.cn+r.ad)).size}개 거래처 · ${rows.length}행 표시</span>
+          <button onclick="_closeModal()" style="background:#F1F5F9;border:none;color:#475569;padding:6px 16px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer">닫기</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  app.innerHTML=html;
+
+  /* 파일 인풋 이벤트 연결 */
+  if(state.showUp&&!state.uploading){
+    const fi=document.getElementById("fi");
+    if(fi)fi.onchange=e=>_handleFile(e.target.files[0]);
+  }
+  /* 모달 검색 이벤트 연결 */
+  if(state.modal){
+    const di=document.getElementById("di");
+    if(di){
+      di.focus();
+      di.oninput=e=>{
+        state.ds=e.target.value;
+        const tb=document.getElementById("tb");if(tb)tb.innerHTML=buildRows();
+        const rows=getDetailRows();
+        const rc=document.getElementById("rc");
+        if(rc)rc.textContent=`${new Set(rows.filter(r=>r.isF).map(r=>r.cn+r.ad)).size}개 거래처 · ${rows.length}행`;
+      };
+    }
+  }
+  /* ESC 닫기 */
+  document.onkeydown=e=>{if(e.key==="Escape"&&state.modal)_closeModal();};
+}
+
+/* ── 초기화 ── */
+render();
+load();
+</script>
+</body>
+</html>
